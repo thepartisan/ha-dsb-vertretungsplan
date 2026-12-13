@@ -14,18 +14,23 @@ from homeassistant.components.sensor import (
 )
 from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .const import (
     ATTR_DAYS,
     ATTR_DAYS_AHEAD,
     ATTR_DOCUMENTS,
+    ATTR_ENTRIES,
     ATTR_NEWS,
     ATTR_PLAN_DAYS,
     ATTR_PLANS,
+    ATTR_ROWS,
+    DOMAIN,
 )
 from .coordinator import DSBConfigEntry, DSBCoordinator
 from .entity import DSBEntity
+from .parser import SubstitutionEntry, normalize_class
 
 PARALLEL_UPDATES = 0
 
@@ -142,10 +147,91 @@ class DSBSensor(DSBEntity, SensorEntity):
         return self.entity_description.attributes_fn(self.coordinator)
 
 
+def _changed(entry: SubstitutionEntry, field: str) -> str:
+    """Return a field as "old → new" when the plan marks it as changed."""
+    value = getattr(entry, field) or ""
+    old = entry.changes.get(field)
+    return f"{old} → {value}" if old and value and old != value else value
+
+
+def _row(entry: SubstitutionEntry) -> str:
+    """One entry as a text line: date|lesson|type|subject|room|text."""
+    fields = [
+        entry.day.isoformat() if entry.day else "",
+        entry.lesson,
+        entry.type,
+        _changed(entry, "subject"),
+        _changed(entry, "room"),
+        entry.text,
+    ]
+    return "|".join(
+        (f or "").replace("|", "/").replace("\r", " ").replace("\n", " ").strip() for f in fields
+    )
+
+
+class DSBClassSensor(DSBEntity, SensorEntity):
+    """Substitutions of one class, entries included.
+
+    Made for devices that can only read a state and its attributes, such as
+    an ESPHome display: `rows` holds the entries as plain text lines
+    (date|lesson|type|subject|room|text), because ESPHome receives every
+    attribute as a string. `entries` has the complete entries, in the same
+    format as the action `get_entries`. A single class has few of them, and
+    they are not recorded, so the 16 kB limit that keeps entries out of the
+    school-wide sensor does not matter here.
+    """
+
+    _attr_icon = "mdi:school"
+    _attr_state_class = SensorStateClass.MEASUREMENT
+    _attr_translation_key = "class_plan"
+    # The entries change with every plan; keep them out of the recorder.
+    _unrecorded_attributes = frozenset({ATTR_ROWS, ATTR_ENTRIES, ATTR_DAYS})
+
+    def __init__(self, coordinator: DSBCoordinator, class_name: str) -> None:
+        super().__init__(coordinator, f"class_{normalize_class(class_name)}")
+        self._attr_translation_key = "class_plan"
+        self._attr_translation_placeholders = {"class_name": class_name}
+        self._class_name = class_name
+
+    @property
+    def native_value(self) -> int:
+        """Return the number of entries for the class in the window."""
+        return len(self.coordinator.entries(self._class_name))
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        """Return the entries of the class."""
+        entries = self.coordinator.entries(self._class_name)
+        updated = self.coordinator.plan_updated_at
+        return {
+            "class_name": self._class_name,
+            ATTR_ROWS: "\n".join(_row(e) for e in entries),
+            ATTR_ENTRIES: [e.as_dict() for e in entries],
+            ATTR_DAYS: [
+                {k: v for k, v in day.items() if k != ATTR_ENTRIES}
+                for day in self.coordinator.grouped(self._class_name)
+            ],
+            "plan_updated": updated.isoformat() if updated else None,
+        }
+
+
 async def async_setup_entry(
     hass: HomeAssistant,
     entry: DSBConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
-    """Set up the sensors."""
-    async_add_entities(DSBSensor(entry.runtime_data, description) for description in SENSORS)
+    """Set up the sensors: the fixed ones plus one per configured class."""
+    coordinator = entry.runtime_data
+    entities: list[SensorEntity] = [DSBSensor(coordinator, d) for d in SENSORS]
+    class_sensors = [DSBClassSensor(coordinator, c) for c in coordinator.classes]
+    entities.extend(class_sensors)
+    async_add_entities(entities)
+
+    # Classes removed in the options: remove their sensors as well.
+    registry = er.async_get(hass)
+    keep = {s.unique_id for s in class_sensors}
+    prefix = f"{entry.entry_id}_class_"
+    for reg in er.async_entries_for_config_entry(registry, entry.entry_id):
+        if reg.domain == "sensor" and reg.platform == DOMAIN and reg.unique_id.startswith(prefix):
+            if reg.unique_id not in keep:
+                registry.async_remove(reg.entity_id)

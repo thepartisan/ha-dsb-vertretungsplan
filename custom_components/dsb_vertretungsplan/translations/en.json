@@ -40,10 +40,14 @@
     "step": {
       "init": {
         "title": "DSB substitution plan",
-        "description": "The sensor \"Substitution plan\" holds the entries from today up to N days ahead.",
+        "description": "The sensor \"Substitution plan\" holds the entries from today up to N days ahead. Each class under \"Classes\" also gets its own sensor with its entries, e.g. for a display.",
         "data": {
           "days_ahead": "Preview in days",
-          "scan_interval_minutes": "Polling interval"
+          "scan_interval_minutes": "Polling interval",
+          "classes": "Classes"
+        },
+        "data_description": {
+          "classes": "Class as in the plan, e.g. 08b. Sensor: \"Substitutions 08b\"."
         }
       }
     }
@@ -67,6 +71,9 @@
       },
       "last_update": {
         "name": "Last poll"
+      },
+      "class_plan": {
+        "name": "Substitutions {class_name}"
       }
     },
     "calendar": {

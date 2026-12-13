@@ -16,6 +16,7 @@ from homeassistant.const import CONF_PASSWORD, CONF_USERNAME, STATE_UNAVAILABLE
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.exceptions import ServiceValidationError
+from homeassistant.helpers import entity_registry as er
 from homeassistant.util import dt as dt_util
 from pytest_homeassistant_custom_component.common import (
     MockConfigEntry,
@@ -24,6 +25,7 @@ from pytest_homeassistant_custom_component.common import (
 
 from custom_components.dsb_vertretungsplan.api import DSBAuthError, DSBConnectionError
 from custom_components.dsb_vertretungsplan.const import (
+    CONF_CLASSES,
     CONF_DAYS_AHEAD,
     CONF_SCAN_INTERVAL_MINUTES,
     DOMAIN,
@@ -33,13 +35,16 @@ from custom_components.dsb_vertretungsplan.const import (
 PLAN = "sensor.dsbmobile_123456_substitution_plan"
 
 
-def _entry(days_ahead: int = 3) -> MockConfigEntry:
+def _entry(days_ahead: int = 3, classes: list[str] | None = None) -> MockConfigEntry:
+    options = {CONF_DAYS_AHEAD: days_ahead, CONF_SCAN_INTERVAL_MINUTES: 30}
+    if classes is not None:
+        options[CONF_CLASSES] = classes
     return MockConfigEntry(
         domain=DOMAIN,
         title="DSBmobile 123456",
         unique_id="123456",
         data={CONF_USERNAME: "123456", CONF_PASSWORD: "secret"},
-        options={CONF_DAYS_AHEAD: days_ahead, CONF_SCAN_INTERVAL_MINUTES: 30},
+        options=options,
     )
 
 
@@ -154,6 +159,8 @@ async def test_get_entries_without_entry(hass: HomeAssistant, mock_client: Async
 async def test_update_failure_keeps_data_and_marks_unavailable(
     hass: HomeAssistant, mock_client: AsyncMock, freezer: FrozenDateTimeFactory
 ) -> None:
+    # Noon: the ticks below must not cross midnight, or today's entries drop out.
+    freezer.move_to(dt_util.now().replace(hour=12, minute=0))
     await _setup(hass, _entry())
     assert hass.states.get(PLAN).state == "3"
 
@@ -194,7 +201,7 @@ async def test_options_reload(hass: HomeAssistant, mock_client: AsyncMock) -> No
     )
     await hass.async_block_till_done()
     assert result["type"] is FlowResultType.CREATE_ENTRY
-    assert entry.options == {CONF_DAYS_AHEAD: 1, CONF_SCAN_INTERVAL_MINUTES: 10}
+    assert entry.options == {CONF_DAYS_AHEAD: 1, CONF_SCAN_INTERVAL_MINUTES: 10, CONF_CLASSES: []}
     assert hass.states.get(PLAN).state == "2"
     assert entry.runtime_data.update_interval == timedelta(minutes=10)
 
@@ -286,7 +293,7 @@ async def test_websocket_entries(
     hass: HomeAssistant, mock_client: AsyncMock, hass_ws_client
 ) -> None:
     """The card's websocket command returns filtered entries."""
-    await _setup(hass, _entry())
+    await _setup(hass, _entry(classes=["08b"]))
     ws = await hass_ws_client(hass)
 
     await ws.send_json(
@@ -299,7 +306,20 @@ async def test_websocket_entries(
     assert msg["result"]["classes"] == ["05a", "08a", "08b", "08c"]
     assert msg["result"]["plan_updated"] is not None
 
-    await ws.send_json({"id": 2, "type": "dsb_vertretungsplan/entries", "entity_id": "sensor.nope"})
+    # The card may point at a class sensor just as well.
+    await ws.send_json(
+        {
+            "id": 2,
+            "type": "dsb_vertretungsplan/entries",
+            "entity_id": CLASS_08B,
+            "class_name": "08b",
+        }
+    )
+    msg = await ws.receive_json()
+    assert msg["success"]
+    assert msg["result"]["count"] == 2
+
+    await ws.send_json({"id": 3, "type": "dsb_vertretungsplan/entries", "entity_id": "sensor.nope"})
     msg = await ws.receive_json()
     assert not msg["success"]
     assert msg["error"]["code"] == "not_found"
@@ -336,7 +356,99 @@ async def test_attributes_stay_small_for_big_school(
             (g, c) for g in range(5, 13) for c in "abcdef" for _ in range(10)
         )
     ]
-    await _setup(hass, _entry())
+    await _setup(hass, _entry(classes=["08b"]))
     state = hass.states.get(PLAN)
     assert state.state == "480"
     assert len(json.dumps(dict(state.attributes))) < 4000
+    state = hass.states.get(CLASS_08B)  # one class: 10 entries, all fields
+    assert state.state == "10"
+    assert len(json.dumps(dict(state.attributes), ensure_ascii=False)) < 8000
+
+
+CLASS_08B = "sensor.dsbmobile_123456_substitutions_08b"
+CLASS_05A = "sensor.dsbmobile_123456_substitutions_5a"
+
+
+async def test_class_sensors(hass: HomeAssistant, mock_client: AsyncMock) -> None:
+    """One sensor per configured class, entries included (for displays)."""
+    await _setup(hass, _entry(classes=["08b", "5a"]))
+    today = dt_util.now().date()
+    tomorrow = today + timedelta(days=1)
+
+    state = hass.states.get(CLASS_08B)
+    assert state is not None
+    assert state.state == "2"  # own entry today + merged class 08abc tomorrow
+    attrs = state.attributes
+    assert attrs["class_name"] == "08b"
+    assert attrs["rows"] == (
+        f"{today.isoformat()}|3|Entfall|Ma||\n"  # date|lesson|type|subject|room|text
+        f"{tomorrow.isoformat()}|6|Raum-Vtr.|Ph|Ph2 → Ph1|"
+    )
+    # complete entries, the same format as the action
+    response = await hass.services.async_call(
+        DOMAIN,
+        SERVICE_GET_ENTRIES,
+        {"class_name": "08b"},
+        blocking=True,
+        return_response=True,
+    )
+    assert attrs["entries"] == response["entries"]
+    assert attrs["entries"][0]["teacher"] == "Müller"
+    assert attrs["entries"][1]["classes"] == "08abc"
+    assert attrs["entries"][1]["changes"] == {"room": "Ph2"}
+    assert [d["count"] for d in attrs["days"]] == [1, 1]
+    assert attrs["days"][0]["info"] == ["Kein Mensabetrieb"]
+    assert "entries" not in attrs["days"][0]
+    assert attrs["plan_updated"] is not None
+
+    state = hass.states.get(CLASS_05A)
+    assert state.state == "1"
+    assert state.attributes["rows"] == f"{today.isoformat()}|1|Vertretung|De||"
+
+
+async def test_class_sensors_follow_options(hass: HomeAssistant, mock_client: AsyncMock) -> None:
+    """Classes added in the options get a sensor; removed ones lose it."""
+    entry = _entry()
+    await _setup(hass, entry)
+    assert hass.states.get(CLASS_08B) is None
+
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"],
+        {
+            CONF_DAYS_AHEAD: 3,
+            CONF_SCAN_INTERVAL_MINUTES: 30,
+            CONF_CLASSES: [" 08b ", "", "8b", "5a"],
+        },
+    )
+    await hass.async_block_till_done()
+    assert entry.options[CONF_CLASSES] == ["08b", "5a"]  # trimmed, 8b = 08b
+    assert hass.states.get(CLASS_08B).state == "2"
+    assert hass.states.get(CLASS_05A).state == "1"
+
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"],
+        {CONF_DAYS_AHEAD: 3, CONF_SCAN_INTERVAL_MINUTES: 30, CONF_CLASSES: ["5a"]},
+    )
+    await hass.async_block_till_done()
+    assert hass.states.get(CLASS_08B) is None
+    assert er.async_get(hass).async_get(CLASS_08B) is None
+    assert hass.states.get(CLASS_05A).state == "1"
+
+
+async def test_last_class_can_be_removed(hass: HomeAssistant, mock_client: AsyncMock) -> None:
+    """The frontend omits an emptied list; the old classes must not come back."""
+    entry = _entry(classes=["08b"])
+    await _setup(hass, entry)
+    assert hass.states.get(CLASS_08B) is not None
+
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+    key = next(k for k in result["data_schema"].schema if k == CONF_CLASSES)
+    assert key.description == {"suggested_value": ["08b"]}  # still shown in the form
+    await hass.config_entries.options.async_configure(
+        result["flow_id"], {CONF_DAYS_AHEAD: 3, CONF_SCAN_INTERVAL_MINUTES: 30}
+    )
+    await hass.async_block_till_done()
+    assert entry.options[CONF_CLASSES] == []
+    assert er.async_get(hass).async_get(CLASS_08B) is None

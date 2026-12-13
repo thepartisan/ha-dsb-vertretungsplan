@@ -33,6 +33,8 @@ The plan is loaded **once per school account**; filtering by class happens on th
 [Set up](#set-up) ·
 [Entities](#entities) ·
 [Dashboard card](#dashboard-card) ·
+[Displays and other devices](#displays-and-other-devices) ·
+[Notification](#notification-about-new-substitutions) ·
 [Action `get_entries`](#action-dsb_vertretungsplanget_entries) ·
 [Troubleshooting & FAQ](#troubleshooting--faq) ·
 [For developers](#for-developers)
@@ -41,6 +43,7 @@ The plan is loaded **once per school account**; filtering by class happens on th
 ## What you get
 
 - **One card per child.** A dashboard card with a visual editor shows the substitutions for one class. It ships with the integration; no second repository and no manual resource entry.
+- **A sensor per class.** Enter your children's classes in the options and each gets a sensor with its entries in the attributes, readable by devices such as an ESPHome display.
 - **Notifications per class.** The action `dsb_vertretungsplan.get_entries` returns the entries of the coming days for one class, ready for a morning notification.
 - **Calendar.** The next substitution as a calendar event, for the calendar card and calendar triggers.
 - **Reliable data.** Uses the same API as the DSBmobile app, no web scraping. When DSB is unreachable, the last good plan is kept and the entities become *unavailable* instead of dropping to 0. An empty plan during the holidays is a valid state.
@@ -98,6 +101,7 @@ Under **Configure** you can change later:
 |------------------|---------|-------------------------------------------------------------|
 | Preview in days  | 3       | The sensor contains entries from today up to N days ahead   |
 | Polling interval | 30 min  | How often DSB is queried (minimum 5 min)                    |
+| Classes          | empty   | One sensor per class with its entries, e.g. `08b` and `05a` for two children (see [Displays and other devices](#displays-and-other-devices)) |
 
 ## Entities
 
@@ -106,6 +110,7 @@ All entities belong to the device "DSBmobile *user ID*". Entity IDs below are th
 | Entity                                    | State                                    | Attributes                                                   |
 |-------------------------------------------|------------------------------------------|--------------------------------------------------------------|
 | `sensor.dsbmobile_<id>_vertretungsplan`   | number of entries (all classes, N days)  | `days` (per day: `date`, `day_label`, `count`, `info`), `classes` (all classes that have entries), `plan_days`, `plan_updated`, `from`, `to`, `days_ahead` |
+| `sensor.dsbmobile_<id>_vertretungen_<class>` | number of entries for the class (N days) | `class_name`, `rows` (entries as text lines), `entries`, `days`, `plan_updated` – one per class from the options |
 | `calendar.dsbmobile_<id>_vertretungsplan` | next entry as an all-day event           | for the calendar card and calendar triggers                  |
 | `sensor.dsbmobile_<id>_planstand`         | time the plan was last published         |                                                              |
 | `sensor.dsbmobile_<id>_nachrichten`       | number of news items                     | `news`                                                       |
@@ -113,7 +118,7 @@ All entities belong to the device "DSBmobile *user ID*". Entity IDs below are th
 | `sensor.dsbmobile_<id>_plane`             | number of plans (diagnostic)             | `plans`, `plan_days`, `errors`                               |
 | `sensor.dsbmobile_<id>_letzte_abfrage`    | last successful poll (diagnostic)        |                                                              |
 
-`days` contains **every plan day inside the window**, including days without entries (`count: 0`). The entries themselves are deliberately not exposed as attributes: the plan of a whole school quickly exceeds the 16 kB Home Assistant allows for state attributes. The card fetches entries through the websocket command `dsb_vertretungsplan/entries`, automations through the action `dsb_vertretungsplan.get_entries` (see below). An entry looks like this:
+`days` contains **every plan day inside the window**, including days without entries (`count: 0`). The entries themselves are deliberately not exposed as attributes of this sensor: the plan of a whole school quickly exceeds the 16 kB Home Assistant allows for state attributes. The card fetches entries through the websocket command `dsb_vertretungsplan/entries`, automations through the action `dsb_vertretungsplan.get_entries` (see below). The class sensors do contain the entries of their class. An entry looks like this:
 
 ```yaml
 date: "2026-10-19"
@@ -137,20 +142,21 @@ The integration ships its own dashboard card and registers it automatically as a
 
 1. Open a dashboard, select the pencil, then **Add card**.
 2. Search for **DSB Vertretungsplan**.
-3. Pick the sensor and the class. For a second child, add the card again with another class; both read the same sensor.
+3. Pick the sensor of the class, for example **Vertretungen 08b**. It exists once the class is entered under **Classes** in the [options](#set-up). For a second child, add the card again with the other class sensor.
 
 In YAML:
 
 ```yaml
 type: custom:dsb-vertretungsplan-card
-entity: sensor.dsbmobile_123456_vertretungsplan
-class: "08b"
+entity: sensor.dsbmobile_123456_vertretungen_08b
 ```
+
+Without a class sensor, or for the whole school, pick the sensor **Vertretungsplan** instead. The card then has the field **Class**; leave it empty to see every class. Existing cards with `class` keep working.
 
 | Option             | Default              | Meaning                                                                   |
 |--------------------|----------------------|---------------------------------------------------------------------------|
-| `entity`           |                      | the "Vertretungsplan" sensor (required)                                   |
-| `class`            | empty                | class, e.g. `08b` or `8b`; merged classes such as `08abc` match. Empty = whole school |
+| `entity`           |                      | a class sensor ("Vertretungen …") or the "Vertretungsplan" sensor (required) |
+| `class`            | empty                | only with the "Vertretungsplan" sensor: class, e.g. `08b` or `8b`; merged classes such as `08abc` match. Empty = whole school |
 | `title`            | "Klasse …"           | custom title                                                              |
 | `icon`             | `mdi:school-outline` | header icon                                                               |
 | `days`             | 0                    | number of days; 0 = window of the integration                             |
@@ -160,6 +166,71 @@ class: "08b"
 | `show_footer`      | `true`               | show the plan timestamp at the bottom                                     |
 | `compact`          | `false`              | lesson, type and subject only                                             |
 | `merge_lessons`    | `true`               | show consecutive lessons with identical content as one row (`5-6. Std`)   |
+
+## Displays and other devices
+
+Devices that read Home Assistant entities, such as an ESPHome display, cannot call the action or the websocket command. For them, enter the classes under **Settings** > **Devices & services** > **DSB Vertretungsplan** > **Configure** > **Classes** (one field per class, e.g. `08b` and `05a`). Each class gets a sensor `sensor.dsbmobile_<id>_vertretungen_<class>` (with an English UI: `..._substitutions_<class>`):
+
+| Attribute      | Content |
+|----------------|---------|
+| state          | number of entries for the class from today up to N days |
+| `class_name`   | the class as entered |
+| `rows`         | the entries as text, one per line: `date\|lesson\|type\|subject\|room\|text`. Changed values read `old → new`. Meant for ESPHome, which receives every attribute as a string |
+| `entries`      | the complete entries as a list, in the same format as under [Entities](#entities) (with `substitute`, `teacher`, `classes`, `columns`, …), for templates |
+| `days`         | per plan day: `date`, `day_label`, `count` for the class, `info` |
+| `plan_updated` | time the plan was published |
+
+```text
+2026-12-08|2|Entfall|Ma||
+2026-12-08|5|Vertretung|De → En|A101|Buch mitbringen
+2026-12-09|3|Raum-Vtr.|Bio|B202 → C3|
+```
+
+In ESPHome:
+
+```yaml
+text_sensor:
+  - platform: homeassistant
+    id: substitutions
+    entity_id: sensor.dsbmobile_123456_vertretungen_08b
+    attribute: rows
+```
+
+Merged classes such as `08abc` count for `08b`. Removing a class in the options removes its sensor. The `rows`, `entries` and `days` attributes are not written to the recorder.
+
+## Notification about new substitutions
+
+With a class sensor, an automation can report only what is **new**: it compares the entries before and after each change. Set your class sensor and your notify action:
+
+```yaml
+alias: New substitutions 08b
+triggers:
+  - trigger: state
+    entity_id: sensor.dsbmobile_123456_vertretungen_08b
+    attribute: rows
+variables:
+  old: "{{ (trigger.from_state.attributes.get('rows') or '').splitlines() if trigger.from_state else [] }}"
+  new: "{{ (trigger.to_state.attributes.get('rows') or '').splitlines() | reject('in', old) | list if trigger.to_state else [] }}"
+conditions:
+  - "{{ trigger.from_state is not none and trigger.from_state.state not in ['unavailable', 'unknown'] }}"
+  - "{{ new | count > 0 }}"
+actions:
+  - action: notify.mobile_app_phone
+    data:
+      title: New substitutions 08b
+      message: |-
+        {% for row in new -%}
+        {% set f = row.split('|') -%}
+        {{ strptime(f[0], '%Y-%m-%d').strftime('%d.%m.') }} {{ f[1] }}. Std: {{ f[2:] | select | join(' · ') }}
+        {% endfor %}
+mode: queued
+```
+
+The message reads, for example, `14.12. 1. Std: Vertretung · D · C3.03`, one line per entry.
+
+- Withdrawn entries and days that have passed do not notify. A changed entry (another room, for example) counts as new.
+- Entries are reported once their day is inside the preview window (**Preview in days**).
+- Entries published while DSB is unreachable or Home Assistant restarts are not reported.
 
 ## Action `dsb_vertretungsplan.get_entries`
 
@@ -227,6 +298,7 @@ logger:
 pip install -r requirements-test.txt
 ruff check custom_components tests scripts
 pytest tests/
+node --test tests/*.mjs      # dashboard card
 ```
 
 See [CHANGELOG.md](CHANGELOG.md) for what changed.

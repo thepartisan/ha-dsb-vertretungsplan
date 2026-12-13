@@ -18,17 +18,36 @@ from .const import (
     ATTR_DAY_LABEL,
     ATTR_ENTRIES,
     ATTR_INFO,
+    CONF_CLASSES,
     CONF_DAYS_AHEAD,
     CONF_SCAN_INTERVAL_MINUTES,
     DEFAULT_DAYS_AHEAD,
     DEFAULT_SCAN_INTERVAL_MINUTES,
     DOMAIN,
 )
-from .parser import SubstitutionEntry
+from .parser import SubstitutionEntry, normalize_class
 
 _LOGGER = logging.getLogger(__name__)
 
 type DSBConfigEntry = ConfigEntry[DSBCoordinator]
+
+
+def clean_classes(values: list[str] | str) -> list[str]:
+    """Return the configured classes stripped, without blanks and duplicates.
+
+    "8b" and "08b" are the same class; the first spelling wins.
+    """
+    if isinstance(values, str):
+        values = values.split(",")
+    result: list[str] = []
+    seen: set[str] = set()
+    for value in values:
+        value = str(value).strip()
+        key = normalize_class(value)
+        if value and key not in seen:
+            seen.add(key)
+            result.append(value)
+    return result
 
 
 class DSBCoordinator(DataUpdateCoordinator[DSBData]):
@@ -53,6 +72,7 @@ class DSBCoordinator(DataUpdateCoordinator[DSBData]):
         )
         self.client = client
         self.days_ahead: int = int(entry.options.get(CONF_DAYS_AHEAD, DEFAULT_DAYS_AHEAD))
+        self.classes: list[str] = clean_classes(entry.options.get(CONF_CLASSES, []))
         self.last_success_at: datetime | None = None
 
     async def _async_update_data(self) -> DSBData:

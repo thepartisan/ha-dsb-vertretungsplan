@@ -130,3 +130,22 @@ def test_empty_plan():
     plan = parser.parse_plan_html("<html><body><p>Keine Vertretungen</p></body></html>")
     assert plan.entries == []
     assert plan.days == []
+
+
+def test_abbreviated_class_column():
+    """Some schools label the class column "Kl." instead of "Klasse(n)"."""
+    html = """
+    <div class="mon_title">14.12.2026 Montag</div>
+    <table class="mon_list">
+      <tr><th>Kl.</th><th>(Fach)</th><th>Std.</th><th>Raum</th><th>Bemerkung</th><th>Art</th></tr>
+      <tr><td>08B</td><td>D</td><td>1</td><td>C3.03</td><td></td><td>Vertretung</td></tr>
+      <tr><td>05A, 05B</td><td>Sp</td><td>3 - 4</td><td>---</td><td></td><td>Entfall</td></tr>
+      <tr><td>Q1-2</td><td>E G1</td><td>2</td><td>E0.08</td><td></td><td>Vertretung</td></tr>
+    </table>
+    """
+    entries = parser.parse_plan_html(html).entries
+    assert [e.class_list for e in entries] == [["08b"], ["05a", "05b"], ["q1-2"]]
+    assert [e.subject for e in entries if e.matches_class("08")] == ["D"]  # not room E0.08
+    assert [e.subject for e in entries if e.matches_class("5b")] == ["Sp"]
+    # the abbreviation must not swallow other headers that start with "Kl"
+    assert parser._canonical_field("Klausur") is None

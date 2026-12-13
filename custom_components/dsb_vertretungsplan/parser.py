@@ -35,7 +35,7 @@ _CLASS_RE = re.compile(r"^(\d{1,2})([a-zäöü]*)$")
 # Order matters: the first matching pattern wins.
 _HEADER_MAP: tuple[tuple[tuple[str, ...], str], ...] = (
     (("art", "typ", "type"), "type"),
-    (("klasse", "klassen", "klasse(n)", "class", "classes"), "classes"),
+    (("klasse", "klassen", "klasse(n)", "kl", "class", "classes"), "classes"),
     (("stunde", "std", "std.", "stunde(n)", "lesson", "period"), "lesson"),
     (("(fach)", "fach", "subject"), "subject"),
     (("raum", "räume", "(raum)", "room"), "room"),
@@ -189,7 +189,7 @@ def _canonical_field(header: str) -> str | None:
     if not key:
         return None
     for names, canonical in _HEADER_MAP:
-        if key in names:
+        if key in names or key.rstrip(".") in names:  # "Kl." = "Kl"
             return canonical
     # Fuzzy fallback on the most common stems.
     for names, canonical in _HEADER_MAP:

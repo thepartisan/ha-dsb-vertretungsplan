@@ -23,6 +23,7 @@ from homeassistant.helpers.selector import (
 
 from .api import DSBAuthError, DSBClient, DSBError
 from .const import (
+    CONF_CLASSES,
     CONF_DAYS_AHEAD,
     CONF_SCAN_INTERVAL_MINUTES,
     DEFAULT_DAYS_AHEAD,
@@ -33,12 +34,13 @@ from .const import (
     MIN_DAYS_AHEAD,
     MIN_SCAN_INTERVAL_MINUTES,
 )
-from .coordinator import DSBConfigEntry
+from .coordinator import DSBConfigEntry, clean_classes
 
 _LOGGER = logging.getLogger(__name__)
 
 _TEXT = TextSelector(TextSelectorConfig(type=TextSelectorType.TEXT))
 _PASSWORD = TextSelector(TextSelectorConfig(type=TextSelectorType.PASSWORD))
+_CLASSES = TextSelector(TextSelectorConfig(type=TextSelectorType.TEXT, multiple=True))
 
 STEP_USER_SCHEMA = vol.Schema(
     {vol.Required(CONF_USERNAME): _TEXT, vol.Required(CONF_PASSWORD): _PASSWORD}
@@ -71,6 +73,12 @@ def _options_schema(defaults: Mapping[str, Any]) -> vol.Schema:
                 CONF_SCAN_INTERVAL_MINUTES,
                 default=defaults.get(CONF_SCAN_INTERVAL_MINUTES, DEFAULT_SCAN_INTERVAL_MINUTES),
             ): _number(MIN_SCAN_INTERVAL_MINUTES, MAX_SCAN_INTERVAL_MINUTES, "min"),
+            # A suggestion, not a default: the frontend leaves an emptied list
+            # out, and a default would bring the removed classes back.
+            vol.Optional(
+                CONF_CLASSES,
+                description={"suggested_value": list(defaults.get(CONF_CLASSES, []))},
+            ): _CLASSES,
         }
     )
 
@@ -183,7 +191,7 @@ class DSBConfigFlow(ConfigFlow, domain=DOMAIN):
 
 
 class DSBOptionsFlow(OptionsFlow):
-    """Options: preview window and polling interval. Changing them reloads the entry."""
+    """Options: preview window, polling interval, classes. Changing them reloads the entry."""
 
     async def async_step_init(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         """Show and store the options."""
@@ -192,6 +200,7 @@ class DSBOptionsFlow(OptionsFlow):
                 data={
                     CONF_DAYS_AHEAD: int(user_input[CONF_DAYS_AHEAD]),
                     CONF_SCAN_INTERVAL_MINUTES: int(user_input[CONF_SCAN_INTERVAL_MINUTES]),
+                    CONF_CLASSES: clean_classes(user_input.get(CONF_CLASSES, [])),
                 }
             )
         return self.async_show_form(

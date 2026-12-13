@@ -6,6 +6,7 @@ DOMAIN = "dsb_vertretungsplan"
 
 CONF_DAYS_AHEAD = "days_ahead"
 CONF_SCAN_INTERVAL_MINUTES = "scan_interval_minutes"
+CONF_CLASSES = "classes"
 
 DEFAULT_DAYS_AHEAD = 3
 MIN_DAYS_AHEAD = 1
@@ -24,6 +25,7 @@ ATTR_PLANS = "plans"
 ATTR_NEWS = "news"
 ATTR_DOCUMENTS = "documents"
 ATTR_DAYS_AHEAD = "days_ahead"
+ATTR_ROWS = "rows"
 
 SERVICE_GET_ENTRIES = "get_entries"
 ATTR_CLASS = "class_name"

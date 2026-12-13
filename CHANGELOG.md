@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.3.0
+
+- New option **Classes**: one sensor per class (`sensor.dsbmobile_<id>_vertretungen_<class>`) with its entries in the attributes – `rows` as text lines for ESPHome displays, `entries` as a list with every field (the format of `get_entries`), `days` with counts per day. Made for devices that cannot call the action, e.g. a display in each child's room. Removing a class removes its sensor; the entry attributes are kept out of the recorder.
+- Card: pick a class sensor and the card takes the class from it; the field for the class is then gone from the editor. The "Vertretungsplan" sensor with the option `class` (empty = whole school) works as before.
+- README: automation that notifies about new substitutions.
+- Plans that abbreviate the class column as "Kl." are recognised: the list of classes is filled again, and filtering by a whole grade (`08`) works.
+
 ## 1.2.4
 
 - README: the disclaimer says that the integration uses the undocumented API of the DSBmobile app.

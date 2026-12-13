@@ -40,10 +40,14 @@
     "step": {
       "init": {
         "title": "DSB Vertretungsplan",
-        "description": "Der Sensor „Vertretungsplan“ enthält die Einträge von heute bis in N Tagen.",
+        "description": "Der Sensor „Vertretungsplan“ enthält die Einträge von heute bis in N Tagen. Für jede Klasse unter „Klassen“ gibt es zusätzlich einen Sensor mit ihren Einträgen, z. B. für ein Display.",
         "data": {
           "days_ahead": "Vorschau in Tagen",
-          "scan_interval_minutes": "Abfrageintervall"
+          "scan_interval_minutes": "Abfrageintervall",
+          "classes": "Klassen"
+        },
+        "data_description": {
+          "classes": "Klasse wie im Plan, z. B. 08b. Sensor: „Vertretungen 08b“."
         }
       }
     }
@@ -67,6 +71,9 @@
       },
       "last_update": {
         "name": "Letzte Abfrage"
+      },
+      "class_plan": {
+        "name": "Vertretungen {class_name}"
       }
     },
     "calendar": {

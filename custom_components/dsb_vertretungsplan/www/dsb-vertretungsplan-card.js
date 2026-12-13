@@ -2,9 +2,10 @@
  * DSB Vertretungsplan Card
  *
  * Lovelace card for the dsb_vertretungsplan integration. Shows the
- * substitution entries of one class for the coming days, read from the
- * school-wide sensor. Two cards with different classes share one sensor and
- * therefore one data fetch.
+ * substitution entries of one class for the coming days. The entity is
+ * either a class sensor (the class comes from the sensor) or the
+ * school-wide sensor together with the option "class" (empty = whole
+ * school).
  *
  * The card is served by the integration itself; no manual resource entry
  * is needed. Vanilla web components, no build step, no dependencies.
@@ -12,7 +13,7 @@
 
 const CARD_TAG = "dsb-vertretungsplan-card";
 const EDITOR_TAG = "dsb-vertretungsplan-card-editor";
-const CARD_VERSION = "1.2.4";
+const CARD_VERSION = "1.3.0";
 
 const CLASS_RE = /^(\d{1,2})([a-zäöü]*)$/;
 const WEEKDAYS = ["Sonntag", "Montag", "Dienstag", "Mittwoch", "Donnerstag", "Freitag", "Samstag"];
@@ -214,6 +215,15 @@ const CARD_STYLE = `
   .compact .line2, .compact .note { display: none; }
 `;
 
+// Class sensors carry their class as an attribute. The attribute is missing
+// while the sensor is unavailable; the entity registry still knows it then.
+function isClassSensor(hass, entityId) {
+  const state = hass && hass.states && hass.states[entityId];
+  if (state && state.attributes && state.attributes.class_name) return true;
+  const entry = hass && hass.entities && hass.entities[entityId];
+  return !!entry && entry.translation_key === "class_plan";
+}
+
 class DsbVertretungsplanCard extends HTMLElement {
   static getConfigElement() {
     return document.createElement(EDITOR_TAG);
@@ -221,9 +231,13 @@ class DsbVertretungsplanCard extends HTMLElement {
 
   static getStubConfig(hass) {
     const states = (hass && hass.states) || {};
-    const entity = Object.keys(states).find(
-      (id) => id.startsWith("sensor.") && states[id].attributes && states[id].attributes.days_ahead !== undefined,
+    const entities = (hass && hass.entities) || {};
+    const find = (test) => Object.keys(states).find((id) => id.startsWith("sensor.") && test(id));
+    const classSensor = find(
+      (id) => isClassSensor(hass, id) && entities[id] && entities[id].platform === "dsb_vertretungsplan",
     );
+    if (classSensor) return { entity: classSensor, show_empty_days: true, show_info: true };
+    const entity = find((id) => states[id].attributes && states[id].attributes.days_ahead !== undefined);
     return { entity: entity || "", class: "", show_empty_days: true, show_info: true };
   }
 
@@ -257,10 +271,18 @@ class DsbVertretungsplanCard extends HTMLElement {
     return pastTime(this._config && this._config.hide_today_after);
   }
 
+  // The class shown: from the class sensor, otherwise from the card option.
+  _class() {
+    const attributes = (this._state && this._state.attributes) || {};
+    if (attributes.class_name) this._sensorClass = String(attributes.class_name);
+    return (this._sensorClass || String(this._config.class || "")).trim();
+  }
+
   setConfig(config) {
     if (!config || !config.entity) {
-      throw new Error("Bitte den Sensor „Vertretungsplan“ als entity angeben.");
+      throw new Error("Bitte einen Sensor „Vertretungen …“ oder „Vertretungsplan“ als entity angeben.");
     }
+    this._sensorClass = ""; // remembered while the sensor is unavailable
     this._config = {
       class: "",
       title: "",
@@ -274,6 +296,7 @@ class DsbVertretungsplanCard extends HTMLElement {
     };
     if (!this.shadowRoot) this.attachShadow({ mode: "open" });
     this._data = null;
+    this._state = this._hass && this._hass.states ? this._hass.states[config.entity] : undefined;
     this._render();
     this._fetch();
   }
@@ -297,7 +320,7 @@ class DsbVertretungsplanCard extends HTMLElement {
     }
     const request = ++this._requestId;
     try {
-      const msg = { type: "dsb_vertretungsplan/entries", entity_id: cfg.entity, class_name: cfg.class || "" };
+      const msg = { type: "dsb_vertretungsplan/entries", entity_id: cfg.entity, class_name: this._class() };
       if (cfg.days > 0) msg.days_ahead = cfg.days;
       const data = await this._hass.callWS(msg);
       if (request !== this._requestId) return;
@@ -350,7 +373,7 @@ class DsbVertretungsplanCard extends HTMLElement {
     if (!this.shadowRoot || !this._config) return;
     const cfg = this._config;
     const state = this._state;
-    const klasse = String(cfg.class || "").trim();
+    const klasse = this._class();
     const title = cfg.title || (klasse ? `Klasse ${klasse}` : "Vertretungsplan");
 
     let body = "";
@@ -389,7 +412,8 @@ class DsbVertretungsplanCard extends HTMLElement {
           .join("");
       }
       const known = Array.isArray(this._data.classes) ? this._data.classes : [];
-      if (total === 0 && klasse && known.length > 0 && !known.includes(normalizeClass(klasse))) {
+      // Helps with typos in the option; a class sensor needs no such hint.
+      if (total === 0 && klasse && !this._sensorClass && known.length > 0 && !known.includes(normalizeClass(klasse))) {
         body += `<div class="info" style="margin:0 16px 12px 16px"><ha-icon icon="mdi:help-circle-outline"></ha-icon>
           <div>Für „${escapeHtml(klasse)}“ gibt es keine Einträge. Klassen im Plan: ${escapeHtml(known.join(", "))}</div></div>`;
       }
@@ -445,7 +469,7 @@ class DsbVertretungsplanCard extends HTMLElement {
     const room = changeMarkup(e, "room");
     const teacher = changeMarkup(e, "teacher");
     const substitute = escapeHtml(e.substitute || "");
-    const showClasses = !this._config.class && e.classes;
+    const showClasses = !this._class() && e.classes;
     const details = [
       room ? `<span><ha-icon icon="mdi:door"></ha-icon>${room}</span>` : "",
       substitute ? `<span><ha-icon icon="mdi:account-arrow-right-outline"></ha-icon>${substitute}</span>` : "",
@@ -497,8 +521,11 @@ const EDITOR_SCHEMA = [
   },
 ];
 
+// A class sensor brings its class along: no field for it.
+const EDITOR_SCHEMA_CLASS_SENSOR = EDITOR_SCHEMA.filter((field) => field.name !== "class");
+
 const EDITOR_LABELS = {
-  entity: "Sensor „Vertretungsplan“",
+  entity: "Sensor („Vertretungen …“ einer Klasse oder „Vertretungsplan“)",
   class: "Klasse (z. B. 08b, leer = alle)",
   title: "Titel (leer = „Klasse …“)",
   days: "Tage (0 = wie Integration)",
@@ -533,6 +560,7 @@ class DsbVertretungsplanCardEditor extends HTMLElement {
         Object.keys(value).forEach((k) => {
           if (value[k] === "" || value[k] === undefined) delete value[k];
         });
+        if (isClassSensor(this._hass, value.entity)) delete value.class;
         this._config = value;
         this.dispatchEvent(
           new CustomEvent("config-changed", { detail: { config: value }, bubbles: true, composed: true }),
@@ -541,7 +569,7 @@ class DsbVertretungsplanCardEditor extends HTMLElement {
       this.appendChild(this._form);
     }
     this._form.hass = this._hass;
-    this._form.schema = EDITOR_SCHEMA;
+    this._form.schema = isClassSensor(this._hass, this._config.entity) ? EDITOR_SCHEMA_CLASS_SENSOR : EDITOR_SCHEMA;
     this._form.data = {
       show_empty_days: true,
       show_info: true,
@@ -562,7 +590,7 @@ if (!customElements.get(CARD_TAG)) {
     name: "DSB Vertretungsplan",
     description: "Vertretungen einer Klasse für die kommenden Tage (Integration DSB Vertretungsplan).",
     preview: true,
-    documentationURL: "https://github.com/yann-karl/dsb_vertretungsplan",
+    documentationURL: "https://github.com/yannick80/ha-dsb-vertretungsplan",
   });
   console.info(`%c DSB-VERTRETUNGSPLAN-CARD %c ${CARD_VERSION} `, "background:#1b2838;color:#fff;font-weight:bold", "background:#ffa600;color:#000");
 }
