@@ -34,7 +34,7 @@ The plan is loaded **once per school account**; filtering by class happens on th
 [Entities](#entities) ·
 [Dashboard card](#dashboard-card) ·
 [Displays and other devices](#displays-and-other-devices) ·
-[Notification](#notification-about-new-substitutions) ·
+[Change detection & events](#change-detection-and-events) ·
 [Action `get_entries`](#action-dsb_vertretungsplanget_entries) ·
 [Troubleshooting & FAQ](#troubleshooting--faq) ·
 [For developers](#for-developers)
@@ -44,7 +44,7 @@ The plan is loaded **once per school account**; filtering by class happens on th
 
 - **One card per child.** A dashboard card with a visual editor shows the substitutions for one class. It ships with the integration; no second repository and no manual resource entry.
 - **A sensor per class.** Enter your children's classes in the options and each gets a sensor with its entries in the attributes, readable by devices such as an ESPHome display.
-- **Notifications per class.** The action `dsb_vertretungsplan.get_entries` returns the entries of the coming days for one class, ready for a morning notification.
+- **Change detection like the app.** Every poll hashes the plan files, the news texts and the documents; real changes fire a `dsb_vertretungsplan_change` event per change — new, changed and withdrawn plans, new/changed news, new documents, filtered to your classes when set. When and where you get notified (Gotify, mobile app, …) is up to your own automations — Home Assistant's notification helpers do the delivery. The action `dsb_vertretungsplan.get_entries` stays for custom automations.
 - **Calendar.** The next substitution as a calendar event, for the calendar card and calendar triggers.
 - **Reliable data.** Uses the same API as the DSBmobile app, no web scraping. When DSB is unreachable, the last good plan is kept and the entities become *unavailable* instead of dropping to 0. An empty plan during the holidays is a valid state.
 - **Understands Untis plans.** Columns are detected by their header, changed values (`<s>old</s> new`, `old?new`) are recognised, merged classes such as `08abc` are expanded to `08a, 08b, 08c`, and several days per file work.
@@ -97,11 +97,15 @@ The plan is loaded **once per school account**; filtering by class happens on th
 
 Under **Configure** you can change later:
 
-| Option           | Default | Meaning                                                     |
-|------------------|---------|-------------------------------------------------------------|
-| Preview in days  | 3       | The sensor contains entries from today up to N days ahead   |
-| Polling interval | 30 min  | How often DSB is queried (minimum 5 min)                    |
-| Classes          | empty   | One sensor per class with its entries, e.g. `08b` and `05a` for two children (see [Displays and other devices](#displays-and-other-devices)) |
+| Option                       | Default | Meaning                                                              |
+|------------------------------|---------|----------------------------------------------------------------------|
+| Preview in days              | 3       | The sensor contains entries from today up to N days ahead            |
+| Polling interval             | 30 min  | How often DSB is queried (minimum 5 min); see [Polling profile](#polling-profile) |
+| Classes                      | empty   | One sensor per class with its entries, e.g. `08b` and `05a` for two children (see [Displays and other devices](#displays-and-other-devices)); when set, the change events only contain entries affecting these classes |
+| Polling profile              | Fixed   | `Fixed` = the interval above; `Smart` = school hours often, night/weekend rarely — see [Polling profile](#polling-profile) |
+| Push registration            | off     | Experimental, see [Push registration](#push-registration-experimental) |
+| Push token                   | empty   | Sent as `pushid` with every login; e.g. provided by an Android relay |
+| Disable TLS verification     | off     | Only for the experimental push registration (apip.dsbmobile.de's certificate expired since 10/2024) |
 
 ## Entities
 
@@ -117,6 +121,9 @@ All entities belong to the device "DSBmobile *user ID*". Entity IDs below are th
 | `sensor.dsbmobile_<id>_dokumente`         | number of documents                      | `documents`                                                  |
 | `sensor.dsbmobile_<id>_plane`             | number of plans (diagnostic)             | `plans`, `plan_days`, `errors`                               |
 | `sensor.dsbmobile_<id>_letzte_abfrage`    | last successful poll (diagnostic)        |                                                              |
+| `sensor.dsbmobile_<id>_letzte_änderung`   | time of the last detected change (diagnostic) |                                                          |
+| `sensor.dsbmobile_<id>_push_status`       | state of the experimental push registration (diagnostic): `deaktiviert`, `kein_token`, `registriert`, `fehler` | details of the last attempt (TLS mode, HTTP status, server message) |
+| `sensor.dsbmobile_<id>_letzte_relay_zustellung` | time of the last relay push delivery (diagnostic)      |                                                              |
 
 `days` contains **every plan day inside the window**, including days without entries (`count: 0`). The entries themselves are deliberately not exposed as attributes of this sensor: the plan of a whole school quickly exceeds the 16 kB Home Assistant allows for state attributes. The card fetches entries through the websocket command `dsb_vertretungsplan/entries`, automations through the action `dsb_vertretungsplan.get_entries` (see below). The class sensors do contain the entries of their class. An entry looks like this:
 
@@ -198,7 +205,103 @@ text_sensor:
 
 Merged classes such as `08abc` count for `08b`. Removing a class in the options removes its sensor. The `rows`, `entries` and `days` attributes are not written to the recorder.
 
-## Notification about new substitutions
+## Change detection and events
+
+### What is detected (new in 1.4.0)
+
+The integration watches the plan itself — the same effect the DSBmobile app has with its push notifications, only with the latency of the polling interval. Detection is always on; there is nothing to enable:
+
+- **What is compared:** every poll hashes the fetched plan files (SHA-256 over the raw HTML), the news texts and the documents and compares them against a fingerprint stored per account. Reported is only what really changed bytes — the `?ticks=` cache-busters in the plan URLs change on every response while the content stays identical, so they are ignored.
+- **No alarm storm:** the first cycle after installing records the current state silently as a reference. A failed plan fetch keeps the last known hash — no false events; a change that happened while DSB was unreachable is detected with the next successful fetch.
+- **What fires an event:** new plans, changed plans, withdrawn plans (only when published within the last day), new/changed news and new documents — each only when the change affects the configured **Classes** (when set) and lies inside the preview window.
+- **Sensor `Letzte Änderung`** (diagnostic): the time of the last detected change.
+
+### Event `dsb_vertretungsplan_change`
+
+One event per detected change. `config_entry` names the account, `source` is `poll` (detected by polling) or `relay` (forwarded, see [Relay push](#relay-push-from-an-android-device-true-push-path)):
+
+```yaml
+kind: plan_new            # plan_new | plan_updated | plan_removed | news_new | news_updated | document_new
+item_id: "subst_001.htm"
+title: "subst_001.htm"
+url: "https://light.dsbcontrol.de/…/subst_001.htm"
+date_raw: "17.12.2026 14:37"
+text: ""                  # the news text, where applicable
+entry_count: 4            # entries affecting the configured classes (plan kinds)
+entries:                   # those entries, same format as get_entries
+  - date: "2026-12-17"
+    day_label: "17.12.2026"
+    type: "Vertretung"
+    classes: "08b"
+    class_list: ["08b"]
+    lesson: "5"
+    subject: "BK → Meier"
+    room: "1Ku"
+    text: ""
+```
+
+Delivery is your side — trigger on the event and let Home Assistant's notification helpers do the rest:
+
+```yaml
+alias: DSB change → Gotify
+triggers:
+  - trigger: event
+    event_type: dsb_vertretungsplan_change
+actions:
+  - action: notify.gotify
+    data:
+      title: "DSB: {{ trigger.event.data.kind }} — {{ trigger.event.data.title }}"
+      message: >-
+        {{ trigger.event.data.date_raw }}
+        {% for e in trigger.event.data.entries -%}
+        {{ e.class_list | join(', ') }} · {{ e.lesson }}. Std · {{ e.type }}
+        {% if e.subject %} · {{ e.subject }}{% endif %}
+        {% if e.room %} · Raum {{ e.room }}{% endif %}
+        {% endfor %}
+        {% if trigger.event.data.text %}{{ trigger.event.data.text }}{% endif %}
+```
+
+### Polling profile
+
+| Profile              | Behaviour                                                                                                     |
+|----------------------|----------------------------------------------------------------------------------------------------------------|
+| **Fixed** (default)  | exactly the configured polling interval — unchanged 1.3.0 behaviour                                            |
+| **Smart**            | school hours (Mon–Fri, 06:00–22:00): every 5 minutes · night: 30 minutes · weekend: 60 minutes — never longer than the configured interval, with ±10 % jitter |
+
+On both profiles a failed poll doubles the next retry (×2 per error, max ×8, capped at 24 h); a successful poll resets it. The entities stay *unavailable* until then — after an outage the retry can land later than the configured interval.
+
+### Push registration (experimental)
+
+The DSBmobile app binds its push registration to the account on every login (`authid` with a `pushid` parameter) and re-registers its content filters at `apip.dsbmobile.de` whenever the token changes. This option reproduces that with a configured **Push token**: the token rides along with every login, and one filter registration is attempted per setup, in the app's shape.
+
+Honest caveats, verified with live probes in December 2026:
+
+- `apip.dsbmobile.de`'s TLS certificate has been **expired since 2024-10-25** (the Android app bypasses the hostname check), and several endpoints answer 500 — the app's own registrations likely fail silently today as well.
+- Whether DSB actually delivers anything based on it cannot be verified from outside — and a headless Home Assistant **cannot receive the FCM push anyway** (no Google Play services transport).
+- The sensor **Push-Status** shows every attempt verbatim (TLS mode, HTTP status, server message): `registriert` only when the server accepts it, otherwise `kein_token` or `fehler`.
+- **Disable TLS verification** only skips the certificate check so the attempt reaches the degraded server — it is not a fix.
+
+The practical push path is the relay below.
+
+### Relay push from an Android device (true push path)
+
+The only way to get notifications at the moment DSB sends them: a real Android device with DSBmobile receives the FCM push, and a relay on that device forwards it to Home Assistant:
+
+```yaml
+# Example: an automation on the phone (Tasker, Acrowd, …) triggers on a
+# notification from de.heinekingmedia.dsbmobile and calls:
+service: dsb_vertretungsplan.relay_push
+data:
+  title: "Neue Vertretungen 08b"
+  message: "1. Std: Mathe → Entfall, 2. Std: Kunst → Verlegung"
+  url: "https://light.dsbcontrol.de/DSBlightWebsite/Data/…/subst_001.htm"
+```
+
+- The action fires a `dsb_vertretungsplan_relay_push` event (payload: `title`, `message`, `url`, `source`, `config_entry`) — delivery stays with your automations, e.g. Gotify on every device, or just the phone that would otherwise miss the DSB push.
+- Identical title+message+link triples are dropped within 2 minutes, so a flapping relay cannot spam the events (debug log).
+- The sensor `Letzte Relay-Zustellung` shows the last delivery.
+
+### Example automation (DIY, pre-1.4.0)
 
 With a class sensor, an automation can report only what is **new**: it compares the entries before and after each change. Set your class sensor and your notify action:
 
@@ -282,6 +385,16 @@ python3 scripts/dsb_check.py USER PASSWORD 08b
 
 The script prints all plans and the parsed entries including `class_list`, and saves the raw HTML as `scripts/plan_<n>.html`. If your school's columns are not recognised, attach that file to an issue; it is what `parser.py` (table `_HEADER_MAP`) needs to be adapted.
 
+### Change events don't arrive
+
+- **Detection is always on** — there is nothing to enable. The sensor **Letzte Änderung** shows when the last change was detected; your automation triggers on the event `dsb_vertretungsplan_change` and can inspect its payload (`kind`, `entries`, …).
+- **The first cycle after installing is silent** (reference state) — a change on a later cycle fires the event.
+- **Classes** set? Then only changes affecting those classes fire events — a plan page listing only other classes stays quiet.
+- **Preview window:** a plan published further ahead than **Preview in days** becomes visible only when its page changes afterwards.
+- **DSB unreachable?** The last known hash is kept; a change that happened during the outage is detected with the next successful fetch. Detection problems are logged („Änderungserkennung fehlgeschlagen“) and never break the update cycle.
+- Relay push: identical title+message+link within 2 minutes is dropped (debug log).
+- With the experimental push registration enabled: the sensor **Push-Status** shows every server response.
+
 ### Debug logs and diagnostics
 
 ```yaml
@@ -309,7 +422,7 @@ See [CHANGELOG.md](CHANGELOG.md) for what changed.
 
 This project is independent and not affiliated with, endorsed by, or supported by DSB / heinekingmedia GmbH or Untis GmbH. The names are used only to say which service the integration works with.
 
-The integration uses the undocumented API of the DSBmobile app with your own DSBmobile account. It is not an official interface: DSB can change or block it at any time, and the integration may then stop working. Keep the polling interval reasonable (the minimum is 5 minutes).
+The integration uses the undocumented API of the DSBmobile app with your own DSBmobile account. It is not an official interface: DSB can change or block it at any time, and the integration may then stop working. Keep the polling interval reasonable (the minimum is 5 minutes). The experimental push registration additionally talks to `apip.dsbmobile.de` — also undocumented, and currently degraded (TLS certificate expired since 2024-10-25); its results are exposed verbatim on the Push-Status sensor.
 
 ## License
 

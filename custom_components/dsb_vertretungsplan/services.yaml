@@ -19,3 +19,31 @@ get_entries:
       selector:
         config_entry:
           integration: dsb_vertretungsplan
+
+relay_push:
+  fields:
+    title:
+      required: true
+      example: "Neue Vertretungen 08b"
+      selector:
+        text:
+    message:
+      required: false
+      example: "1. Std: Mathe → Verlegung nach 135"
+      selector:
+        text:
+    url:
+      required: false
+      example: "https://light.dsbcontrol.de/DSBlightWebsite/Data/…/subst_001.htm"
+      selector:
+        text:
+    source:
+      required: false
+      example: "android-relay"
+      selector:
+        text:
+    config_entry:
+      required: false
+      selector:
+        config_entry:
+          integration: dsb_vertretungsplan

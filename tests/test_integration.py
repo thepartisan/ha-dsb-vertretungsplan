@@ -6,7 +6,8 @@ Run with:  pytest tests/   (needs pytest-homeassistant-custom-component)
 from __future__ import annotations
 
 from datetime import datetime, timedelta
-from unittest.mock import AsyncMock
+from typing import Any
+from unittest.mock import AsyncMock, patch
 
 from freezegun.api import FrozenDateTimeFactory
 import pytest
@@ -23,22 +24,39 @@ from pytest_homeassistant_custom_component.common import (
     async_fire_time_changed,
 )
 
-from custom_components.dsb_vertretungsplan.api import DSBAuthError, DSBConnectionError
+from custom_components.dsb_vertretungsplan.api import DSBAuthError, DSBConnectionError, DSBItem
 from custom_components.dsb_vertretungsplan.const import (
+    ATTR_CONFIG_ENTRY,
     CONF_CLASSES,
     CONF_DAYS_AHEAD,
+    CONF_POLL_PROFILE,
+    CONF_PUSH_INSECURE_TLS,
+    CONF_PUSH_REGISTER,
+    CONF_PUSH_TOKEN,
     CONF_SCAN_INTERVAL_MINUTES,
     DOMAIN,
+    EVENT_CHANGE,
+    EVENT_RELAY_PUSH,
+    PLAN_NEW,
+    POLL_PROFILE_FIXED,
+    POLL_PROFILE_SMART,
     SERVICE_GET_ENTRIES,
+    SERVICE_RELAY_PUSH,
 )
 
 PLAN = "sensor.dsbmobile_123456_substitution_plan"
 
 
-def _entry(days_ahead: int = 3, classes: list[str] | None = None) -> MockConfigEntry:
+def _entry(
+    days_ahead: int = 3,
+    classes: list[str] | None = None,
+    extra_options: dict[str, Any] | None = None,
+) -> MockConfigEntry:
     options = {CONF_DAYS_AHEAD: days_ahead, CONF_SCAN_INTERVAL_MINUTES: 30}
     if classes is not None:
         options[CONF_CLASSES] = classes
+    if extra_options:
+        options.update(extra_options)
     return MockConfigEntry(
         domain=DOMAIN,
         title="DSBmobile 123456",
@@ -171,9 +189,11 @@ async def test_update_failure_keeps_data_and_marks_unavailable(
     await hass.async_block_till_done()
     assert hass.states.get(PLAN).state == STATE_UNAVAILABLE
 
-    # Recovery.
+    # Recovery. The failed poll set the doubled interval (60 min — the
+    # fixed-profile error backoff), so the retry comes no earlier than
+    # 12:00 + 31 min + 60 min; tick past that.
     mock_client.async_get_data.side_effect = None
-    freezer.tick(timedelta(minutes=31))
+    freezer.tick(timedelta(minutes=61))
     async_fire_time_changed(hass)
     await hass.async_block_till_done()
     assert hass.states.get(PLAN).state == "3"
@@ -201,7 +221,16 @@ async def test_options_reload(hass: HomeAssistant, mock_client: AsyncMock) -> No
     )
     await hass.async_block_till_done()
     assert result["type"] is FlowResultType.CREATE_ENTRY
-    assert entry.options == {CONF_DAYS_AHEAD: 1, CONF_SCAN_INTERVAL_MINUTES: 10, CONF_CLASSES: []}
+    # The options flow now persists every option (defaults included).
+    assert entry.options == {
+        CONF_DAYS_AHEAD: 1,
+        CONF_SCAN_INTERVAL_MINUTES: 10,
+        CONF_CLASSES: [],
+        CONF_POLL_PROFILE: POLL_PROFILE_FIXED,
+        CONF_PUSH_REGISTER: False,
+        CONF_PUSH_TOKEN: "",
+        CONF_PUSH_INSECURE_TLS: False,
+    }
     assert hass.states.get(PLAN).state == "2"
     assert entry.runtime_data.update_interval == timedelta(minutes=10)
 
@@ -452,3 +481,181 @@ async def test_last_class_can_be_removed(hass: HomeAssistant, mock_client: Async
     await hass.async_block_till_done()
     assert entry.options[CONF_CLASSES] == []
     assert er.async_get(hass).async_get(CLASS_08B) is None
+
+
+# ------------------------------------ change detection + relay push + push status
+
+
+def _state_for(hass: HomeAssistant, entry: MockConfigEntry, suffix: str) -> Any | None:
+    """Return the state of the entry's sensor whose unique_id ends with suffix."""
+    reg = er.async_get(hass)
+    for reg_entry in er.async_entries_for_config_entry(reg, entry.entry_id):
+        if str(reg_entry.unique_id).endswith(suffix):
+            return hass.states.get(reg_entry.entity_id)
+    return None
+
+
+async def test_options_reach_the_coordinator(hass: HomeAssistant, mock_client: AsyncMock) -> None:
+    entry = _entry(classes=["08b"], extra_options={CONF_POLL_PROFILE: POLL_PROFILE_SMART})
+    await _setup(hass, entry)
+    coordinator = entry.runtime_data
+    assert coordinator.classes == ["08b"]
+    assert coordinator.poll_profile == POLL_PROFILE_SMART
+    assert coordinator.push_register_enabled is False
+    # Change detection is always on; the first cycle seeds the fingerprint
+    # silently, so there is no change timestamp — and no pending attribute.
+    assert coordinator.last_change_at is None
+    assert "pending_notifications" not in hass.states.get(PLAN).attributes
+    # The smart profile never exceeds the configured interval (+ jitter margin).
+    minutes = coordinator.update_interval.total_seconds() / 60
+    assert 1 <= minutes <= 33
+
+
+async def test_change_event_fires_on_a_new_plan(hass: HomeAssistant, mock_client: AsyncMock) -> None:
+    """A plan that was not in the fingerprint fires exactly one event."""
+    entry = _entry()
+    await _setup(hass, entry)  # seeds the sample data silently
+
+    events: list[Any] = []
+    hass.bus.async_listen(EVENT_CHANGE, lambda event: events.append(event))
+
+    data = mock_client.async_get_data.return_value
+    data.plans.append(
+        DSBItem(
+            id="99",
+            title="subst_099.htm",
+            date=datetime(2026, 12, 17, 10, 37),
+            date_raw="17.12.2026 10:37",
+            url="https://light.dsbcontrol.de/x/subst_099.htm",
+            is_html=True,
+            content_hash="hash-neu",
+        )
+    )
+    await entry.runtime_data.async_refresh()
+    await hass.async_block_till_done()
+
+    assert len(events) == 1
+    payload = events[0].data
+    assert payload["kind"] == PLAN_NEW
+    assert payload["item_id"] == "99"
+    assert payload["config_entry"] == entry.entry_id
+    assert payload["source"] == "poll"
+    assert entry.runtime_data.last_change_at is not None
+    state = _state_for(hass, entry, "last_change")
+    assert state is not None
+    assert state.state not in (STATE_UNAVAILABLE, "unknown")
+
+
+async def test_relay_push_fires_an_event_and_deduplicates(
+    hass: HomeAssistant, mock_client: AsyncMock
+) -> None:
+    entry = _entry()
+    await _setup(hass, entry)
+
+    events: list[Any] = []
+    hass.bus.async_listen(EVENT_RELAY_PUSH, lambda event: events.append(event))
+
+    first = {
+        "title": "Neue Vertretungen 08b",
+        "message": "1. Std: Mathe → Entfall",
+        "url": "https://light.dsbcontrol.de/x.htm",
+    }
+    await hass.services.async_call(DOMAIN, SERVICE_RELAY_PUSH, first, blocking=True)
+    await hass.async_block_till_done()
+    assert len(events) == 1
+    payload = events[0].data
+    assert payload["title"] == "Neue Vertretungen 08b"
+    assert payload["message"] == "1. Std: Mathe → Entfall"
+    assert payload["url"] == "https://light.dsbcontrol.de/x.htm"
+    assert payload["source"] == "relay"
+    assert payload["config_entry"] == entry.entry_id
+    # The coordinator attribute is set immediately; the diagnostic sensor
+    # re-renders with the next poll (its lag is not asserted here).
+    assert entry.runtime_data.last_relay_push is not None
+
+    # Identical title+message+link within two minutes → dropped.
+    await hass.services.async_call(DOMAIN, SERVICE_RELAY_PUSH, first, blocking=True)
+    await hass.async_block_till_done()
+    assert len(events) == 1
+
+    # Different content goes through.
+    await hass.services.async_call(
+        DOMAIN,
+        SERVICE_RELAY_PUSH,
+        {"title": "Neue Vertretungen 08b", "message": "2. Std: Kunst → Verlegung"},
+        blocking=True,
+    )
+    await hass.async_block_till_done()
+    assert len(events) == 2
+
+
+async def test_relay_push_unknown_entry(hass: HomeAssistant, mock_client: AsyncMock) -> None:
+    await _setup(hass, _entry())
+    with pytest.raises(ServiceValidationError):
+        await hass.services.async_call(
+            DOMAIN,
+            SERVICE_RELAY_PUSH,
+            {"title": "x", ATTR_CONFIG_ENTRY: "nonexistent"},
+            blocking=True,
+        )
+
+
+def _push_status(
+    *, http_status: int | None, success: bool | None, message: str, pushid_set: bool
+) -> dict[str, Any]:
+    """Build the status dict that push.async_register returns."""
+    return {
+        "pushid_set": pushid_set,
+        "filters": {"count": 0, "names": []},
+        "apip": {
+            "attempted_at": "2026-12-17T12:00:00+00:00",
+            "tls": "verified",
+            "http_status": http_status,
+            "success": success,
+            "message": message,
+        },
+    }
+
+
+async def test_push_status_sensor_registriert(
+    hass: HomeAssistant, mock_client: AsyncMock
+) -> None:
+    entry = _entry(extra_options={CONF_PUSH_REGISTER: True, CONF_PUSH_TOKEN: "token-abc"})
+    status = _push_status(http_status=200, success=True, message="", pushid_set=True)
+    with patch(
+        "custom_components.dsb_vertretungsplan.push.async_register",
+        new=AsyncMock(return_value=status),
+    ):
+        await _setup(hass, entry)
+    state = _state_for(hass, entry, "push_status")
+    assert state is not None
+    assert state.state == "registriert"
+    assert state.attributes["pushid_set"] is True
+    assert state.attributes["apip"]["http_status"] == 200
+
+
+async def test_push_status_sensor_ohne_token(hass: HomeAssistant, mock_client: AsyncMock) -> None:
+    entry = _entry(extra_options={CONF_PUSH_REGISTER: True})
+    status = _push_status(
+        http_status=None,
+        success=None,
+        pushid_set=False,
+        message="Kein Push-Token konfiguriert — nur die authid-Variante ohne Token aktiv.",
+    )
+    with patch(
+        "custom_components.dsb_vertretungsplan.push.async_register",
+        new=AsyncMock(return_value=status),
+    ):
+        await _setup(hass, entry)
+    state = _state_for(hass, entry, "push_status")
+    assert state is not None
+    assert state.state == "kein_token"
+
+
+async def test_push_status_sensor_deaktiviert(hass: HomeAssistant, mock_client: AsyncMock) -> None:
+    entry = _entry()
+    await _setup(hass, entry)
+    state = _state_for(hass, entry, "push_status")
+    assert state is not None
+    assert state.state == "deaktiviert"
+    assert state.attributes["pushid_set"] is False

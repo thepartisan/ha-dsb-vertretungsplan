@@ -13,6 +13,7 @@ from custom_components.dsb_vertretungsplan.api import (
     DSBAuthError,
     DSBClient,
     DSBConnectionError,
+    content_hash,
     decode_html,
 )
 
@@ -35,6 +36,7 @@ class FakeDSB:
         self.plan_status = 200
         self.login_status = 200
         self.issue_dead_tokens = False
+        self.news_detail: str = ""
         self.server: TestServer | None = None
 
     def url(self, path: str) -> str:
@@ -95,7 +97,7 @@ class FakeDSB:
                     "Id": "n1",
                     "Title": "Elternabend",
                     "Date": "17.10.2026 09:00",
-                    "Detail": "",
+                    "Detail": self.news_detail,
                 }
             ]
         )
@@ -189,3 +191,55 @@ def test_decode_html_charset() -> None:
     assert "Müller" in decode_html(raw)
     raw = '<meta charset="utf-8"><p>Müller</p>'.encode()
     assert "Müller" in decode_html(raw)
+
+
+async def test_plan_metadata_and_content_hash(fake_dsb: FakeDSB, make_client) -> None:
+    """Ticks/ConType/Preview are captured; the hash covers the bytes, not the URL."""
+
+    def timetables(ticks: str) -> list:
+        return [
+            {
+                "Id": "root",
+                "Date": "17.12.2026 10:37",
+                "Title": "Pläne",
+                "Childs": [
+                    {
+                        "Id": "1",
+                        "Date": "17.12.2026 10:37",
+                        "Title": "subst_001.htm",
+                        "Detail": f"{fake_dsb.url('/plans/subst_001.htm')}?{ticks}",
+                        "ConType": 6,
+                        "Preview": "guid/subst/preview.png",
+                        "Childs": [],
+                    }
+                ],
+            }
+        ]
+
+    fake_dsb.timetables = lambda: timetables("639331168020403704")
+    data = await make_client().async_get_data()
+    assert len(data.plans) == 1
+    plan = data.plans[0]
+    assert plan.ticks == "639331168020403704"
+    assert plan.con_type == 6
+    assert plan.preview_url == (
+        "https://light.dsbcontrol.de/DSBlightWebsite/Data/guid/subst/preview.png"
+    )
+    assert plan.content_hash == content_hash(PLAN_HTML)
+
+    # Same bytes, other cache-buster → same hash (that is the whole point:
+    # the ticks parameter changes on every DSB response).
+    fake_dsb.timetables = lambda: timetables("639331168020403710")
+    data2 = await make_client().async_get_data()
+    assert data2.plans[0].ticks == "639331168020403710"
+    assert data2.plans[0].content_hash == plan.content_hash
+
+
+async def test_news_text_and_hash(fake_dsb: FakeDSB, make_client) -> None:
+    """News carry their text inline in Detail; the hash covers that text."""
+    text = "Der Elternabend findet am Montag um 18 Uhr statt."
+    fake_dsb.news_detail = text
+    data = await make_client().async_get_data()
+    assert len(data.news) == 1
+    assert data.news[0].text == text
+    assert data.news[0].content_hash == content_hash(text)

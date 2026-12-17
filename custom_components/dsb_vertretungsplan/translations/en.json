@@ -40,14 +40,22 @@
     "step": {
       "init": {
         "title": "DSB substitution plan",
-        "description": "The sensor \"Substitution plan\" holds the entries from today up to N days ahead. Each class under \"Classes\" also gets its own sensor with its entries, e.g. for a display.",
+        "description": "The sensor \"Substitution plan\" holds the entries from today up to N days ahead. Each class under \"Classes\" also gets its own sensor with its entries, e.g. for a display. When DSB changes something, the integration fires a \"dsb_vertretungsplan_change\" event — when and where you get notified is up to your own automations.",
         "data": {
           "days_ahead": "Preview in days",
           "scan_interval_minutes": "Polling interval",
-          "classes": "Classes"
+          "classes": "Classes",
+          "poll_profile": "Polling profile",
+          "push_register": "Push registration (experimental)",
+          "push_token": "Push token",
+          "push_insecure_tls": "Disable TLS verification for apip.dsbmobile.de"
         },
         "data_description": {
-          "classes": "Class as in the plan, e.g. 08b. Sensor: \"Substitutions 08b\"."
+          "classes": "Class as in the plan, e.g. 08b. Sensor: \"Substitutions 08b\". When classes are configured, the change events only contain entries affecting those classes.",
+          "poll_profile": "\"Fixed\": the configured interval. \"Smart\": school hours (Mon–Fri, 6–22) every 5 minutes, night 30 minutes, weekend 60 minutes — never longer than the configured interval, with random jitter (\"Smart\" only). On both profiles a failed poll doubles the next interval (error backoff, max ×8, capped at 24 h).",
+          "push_register": "Experimental: sends a push token to DSB on every start (authid login + POST apip.dsbmobile.de/filters, like the Android app) — receiving-side only, nothing is delivered through Home Assistant. Whether DSB actually delivers anything based on it cannot be verified from outside — apip.dsbmobile.de's certificate has expired since 10/2024 and several endpoints answer 500. The \"Push status\" sensor shows every answer in detail.",
+          "push_token": "Token sent as \"pushid\" with every authid login (e.g. provided by an Android relay). Empty = register without a token.",
+          "push_insecure_tls": "apip.dsbmobile.de has been serving an expired TLS certificate since 10/2024 (the Android app bypasses the hostname check). Enable only if the registration should go through despite the certificate error — the connection is then established without verified TLS certificates."
         }
       }
     }
@@ -72,6 +80,15 @@
       "last_update": {
         "name": "Last poll"
       },
+      "last_change": {
+        "name": "Last change"
+      },
+      "push_status": {
+        "name": "Push status"
+      },
+      "last_relay_push": {
+        "name": "Last relay push"
+      },
       "class_plan": {
         "name": "Substitutions {class_name}"
       }
@@ -94,6 +111,32 @@
         "days_ahead": {
           "name": "Days",
           "description": "Number of days from today. Default: the integration option."
+        },
+        "config_entry": {
+          "name": "Account",
+          "description": "Only needed with several DSB accounts."
+        }
+      }
+    },
+    "relay_push": {
+      "name": "Forward relay push",
+      "description": "Turns a DSB notification that was received on a device (e.g. via an Android relay) into a \"dsb_vertretungsplan_relay_push\" event — delivery is up to your own automations. Identical title/message/link triples are not fired twice within two minutes.",
+      "fields": {
+        "title": {
+          "name": "Title",
+          "description": "e.g. \"New substitutions 08b\"."
+        },
+        "message": {
+          "name": "Message",
+          "description": "Content of the notification."
+        },
+        "url": {
+          "name": "Link",
+          "description": "The plan link, if the notification contains one."
+        },
+        "source": {
+          "name": "Source",
+          "description": "Label of the relay, e.g. \"android-relay\"."
         },
         "config_entry": {
           "name": "Account",

@@ -51,12 +51,15 @@ from .const import (
     ATTR_DAYS,
     ATTR_DAYS_AHEAD,
     ATTR_ENTRIES,
+    CONF_PUSH_TOKEN,
     DOMAIN,
     MAX_DAYS_AHEAD,
     MIN_DAYS_AHEAD,
     SERVICE_GET_ENTRIES,
+    SERVICE_RELAY_PUSH,
 )
 from .coordinator import DSBConfigEntry, DSBCoordinator
+from . import push
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -70,6 +73,16 @@ GET_ENTRIES_SCHEMA = vol.Schema(
         vol.Optional(ATTR_DAYS_AHEAD): vol.All(
             vol.Coerce(int), vol.Range(min=MIN_DAYS_AHEAD, max=MAX_DAYS_AHEAD)
         ),
+        vol.Optional(ATTR_CONFIG_ENTRY): cv.string,
+    }
+)
+
+RELAY_SCHEMA = vol.Schema(
+    {
+        vol.Required("title"): cv.string,
+        vol.Optional("message", default=""): cv.string,
+        vol.Optional("url", default=""): cv.string,
+        vol.Optional("source", default="relay"): cv.string,
         vol.Optional(ATTR_CONFIG_ENTRY): cv.string,
     }
 )
@@ -98,6 +111,33 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
         coordinator = _coordinator_for(call)
         return _entries_response(coordinator, call.data[ATTR_CLASS], call.data.get(ATTR_DAYS_AHEAD))
 
+    async def _relay_push(call: ServiceCall) -> None:
+        """Forward a push received on a device (e.g. an Android relay) into HA.
+
+        The DSBmobile app on a real phone gets the FCM push; a relay on
+        that phone can forward it here, and this integration fires a
+        ``dsb_vertretungsplan_relay_push`` event — the closest thing to
+        real push without Google Play services on the HA host.  Delivery
+        stays with the user's automations.
+        """
+        entries: list[DSBConfigEntry] = [
+            e
+            for e in hass.config_entries.async_entries(DOMAIN)
+            if e.state is ConfigEntryState.LOADED
+        ]
+        if entry_id := call.data.get(ATTR_CONFIG_ENTRY):
+            entries = [e for e in entries if e.entry_id == entry_id]
+        if not entries:
+            raise ServiceValidationError(
+                translation_domain=DOMAIN, translation_key="no_config_entry"
+            )
+        title = call.data["title"]
+        message = call.data.get("message", "")
+        url = call.data.get("url", "")
+        source = call.data.get("source", "relay")
+        for config_entry in entries:
+            await config_entry.runtime_data.handle_relay_push(title, message, url, source)
+
     hass.services.async_register(
         DOMAIN,
         SERVICE_GET_ENTRIES,
@@ -105,6 +145,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
         schema=GET_ENTRIES_SCHEMA,
         supports_response=SupportsResponse.ONLY,
     )
+    hass.services.async_register(DOMAIN, SERVICE_RELAY_PUSH, _relay_push, schema=RELAY_SCHEMA)
     websocket_api.async_register_command(hass, ws_get_entries)
     return True
 
@@ -223,12 +264,22 @@ async def async_setup_entry(hass: HomeAssistant, entry: DSBConfigEntry) -> bool:
         entry.data[CONF_USERNAME],
         entry.data[CONF_PASSWORD],
         async_get_clientsession(hass),
+        # The configured push token rides along with every authid login
+        # (the app does the same); the apip filter registration below is
+        # the experimental second half.  See push.py for the caveats.
+        push_id=str(entry.options.get(CONF_PUSH_TOKEN, "") or "").strip(),
     )
     coordinator = DSBCoordinator(hass, entry, client)
     # Raises ConfigEntryNotReady on connection problems (HA retries later)
     # and ConfigEntryAuthFailed on bad credentials (HA starts re-auth).
     await coordinator.async_config_entry_first_refresh()
     entry.runtime_data = coordinator
+
+    if coordinator.push_register_enabled:
+        try:
+            coordinator.push_status = await push.async_register(coordinator)
+        except Exception:  # noqa: BLE001
+            _LOGGER.exception("Push-Registrierung fehlgeschlagen")
 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     entry.async_on_unload(entry.add_update_listener(_async_update_listener))

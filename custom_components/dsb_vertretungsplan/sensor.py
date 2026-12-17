@@ -25,6 +25,7 @@ from .const import (
     ATTR_NEWS,
     ATTR_PLAN_DAYS,
     ATTR_PLANS,
+    ATTR_PUSH_STATUS,
     ATTR_ROWS,
     DOMAIN,
 )
@@ -75,6 +76,27 @@ def _plans_attributes(coordinator: DSBCoordinator) -> dict[str, Any]:
     }
 
 
+def _push_state(coordinator: DSBCoordinator) -> str:
+    """Short state of the experimental push registration."""
+    if not coordinator.push_register_enabled:
+        return "deaktiviert"
+    status = coordinator.push_status or {}
+    apip = status.get("apip") or {}
+    if apip.get("success") is True:
+        return "registriert"
+    if not status.get("pushid_set"):
+        return "kein_token"
+    return "fehler"
+
+
+def _push_attributes(coordinator: DSBCoordinator) -> dict[str, Any]:
+    """Details of the last push registration attempt (see push.py)."""
+    status = dict(coordinator.push_status or {})
+    status.setdefault("pushid_set", coordinator.push_register_enabled)
+    status.setdefault(ATTR_PUSH_STATUS, _push_state(coordinator))
+    return status
+
+
 SENSORS: tuple[DSBSensorDescription, ...] = (
     DSBSensorDescription(
         key="plan",
@@ -121,6 +143,29 @@ SENSORS: tuple[DSBSensorDescription, ...] = (
         device_class=SensorDeviceClass.TIMESTAMP,
         entity_category=EntityCategory.DIAGNOSTIC,
         value_fn=lambda c: c.last_success_at,
+    ),
+    DSBSensorDescription(
+        key="last_change",
+        translation_key="last_change",
+        device_class=SensorDeviceClass.TIMESTAMP,
+        entity_category=EntityCategory.DIAGNOSTIC,
+        value_fn=lambda c: c.last_change_at,
+    ),
+    DSBSensorDescription(
+        key="push_status",
+        translation_key="push_status",
+        icon="mdi:bell-check-outline",
+        entity_category=EntityCategory.DIAGNOSTIC,
+        value_fn=_push_state,
+        attributes_fn=_push_attributes,
+    ),
+    DSBSensorDescription(
+        key="last_relay_push",
+        translation_key="last_relay_push",
+        icon="mdi:cellphone-arrow-down",
+        device_class=SensorDeviceClass.TIMESTAMP,
+        entity_category=EntityCategory.DIAGNOSTIC,
+        value_fn=lambda c: c.last_relay_push,
     ),
 )
 

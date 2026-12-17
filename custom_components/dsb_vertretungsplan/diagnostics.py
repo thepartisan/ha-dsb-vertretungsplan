@@ -9,8 +9,9 @@ from homeassistant.const import CONF_PASSWORD, CONF_USERNAME
 from homeassistant.core import HomeAssistant
 
 from .coordinator import DSBConfigEntry
+from .const import CONF_PUSH_TOKEN
 
-TO_REDACT = {CONF_USERNAME, CONF_PASSWORD, "url"}
+TO_REDACT = {CONF_USERNAME, CONF_PASSWORD, CONF_PUSH_TOKEN, "url"}
 
 
 async def async_get_config_entry_diagnostics(
@@ -32,6 +33,15 @@ async def async_get_config_entry_diagnostics(
                 coordinator.last_success_at.isoformat() if coordinator.last_success_at else None
             ),
             "update_interval": str(coordinator.update_interval),
+            "poll_profile": coordinator.poll_profile,
+            "push_register_enabled": coordinator.push_register_enabled,
+            "push_status": coordinator.push_status,
+            "last_change_at": (
+                coordinator.last_change_at.isoformat() if coordinator.last_change_at else None
+            ),
+            "last_relay_push": (
+                coordinator.last_relay_push.isoformat() if coordinator.last_relay_push else None
+            ),
         },
     }
     if data is not None:

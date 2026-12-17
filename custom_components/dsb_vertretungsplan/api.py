@@ -9,10 +9,12 @@ The module has no Home Assistant dependencies.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 from dataclasses import dataclass, field
 from datetime import datetime
 import logging
 from typing import Any
+import urllib.parse
 
 import aiohttp
 
@@ -32,6 +34,39 @@ USER_AGENT = "Mozilla/5.0 (Linux; Android 12) DSBmobile/35"
 
 _HTML_EXTENSIONS = (".htm", ".html")
 _TEXT_ENCODINGS = ("utf-8", "cp1252", "iso-8859-1")
+# Preview images hang next to the plan files on the light host.
+PREVIEW_BASE_URL = "https://light.dsbcontrol.de/DSBlightWebsite/Data/"
+# Length of the content fingerprint used for change detection.
+HASH_LENGTH = 16
+
+
+def content_hash(raw: bytes | str) -> str:
+    """Return a short, stable SHA-256 fingerprint of plan/news content.
+
+    The ``?ticks=`` cache-buster in the plan URLs changes on every DSB
+    response while the content stays byte-identical (verified 2026-12),
+    so the hash of the bytes is the reliable change signal.
+    """
+    data = raw.encode("utf-8", errors="replace") if isinstance(raw, str) else raw
+    return hashlib.sha256(data).hexdigest()[:HASH_LENGTH]
+
+
+def _ticks_from_url(url: str) -> str:
+    """Return the long digit cache-buster parameter of a DSB file URL."""
+    for part in urllib.parse.urlparse(url).query.split("&"):
+        if part.isdigit() and len(part) >= 15:
+            return part
+    return ""
+
+
+def _full_preview_url(preview: Any) -> str:
+    """Turn the relative Preview path of a DSB item into a full URL."""
+    text = str(preview or "").strip()
+    if not text:
+        return ""
+    if text.startswith("http://") or text.startswith("https://"):
+        return text
+    return PREVIEW_BASE_URL + text.lstrip("/")
 
 
 class DSBError(Exception):
@@ -56,6 +91,13 @@ class DSBItem:
     date_raw: str
     url: str
     is_html: bool = False
+    # Change detection and diagnostics (filled in as far as the list
+    # endpoints deliver them; see notes/01 in the upstream repository).
+    content_hash: str = ""
+    ticks: str = ""
+    con_type: int | None = None
+    preview_url: str = ""
+    text: str = ""  # news carry their full text inline in "Detail"
 
     def as_dict(self) -> dict[str, Any]:
         """Return a JSON serialisable representation."""
@@ -81,6 +123,9 @@ class DSBData:
     plan_days: list = field(default_factory=list)
     # Failures while downloading individual plan files (title -> reason).
     plan_errors: dict[str, str] = field(default_factory=dict)
+    # Successfully parsed plan content per item id (changes.py uses it to
+    # attribute entries to the plan they came from).
+    plan_results: dict[str, ParsedPlan] = field(default_factory=dict)
 
     @property
     def plan_timestamp(self) -> datetime | None:
@@ -130,11 +175,16 @@ class DSBClient:
         password: str,
         session: aiohttp.ClientSession,
         base_url: str = BASE_URL,
+        push_id: str = "",
     ) -> None:
         self._username = username
         self._password = password
         self._session = session
         self._base_url = base_url.rstrip("/")
+        # Optional push registration: the app sends its FCM token as the
+        # `pushid` parameter on every authid login (see notes/01).  An
+        # empty value keeps the historical behaviour.
+        self._push_id = (push_id or "").strip()
         self._token: str | None = None
         self._auth_lock = asyncio.Lock()
 
@@ -142,7 +192,12 @@ class DSBClient:
 
     async def async_login(self) -> str:
         """Fetch a fresh auth token. Raises DSBAuthError on bad credentials."""
-        params = {**AUTH_PARAMS, "user": self._username, "password": self._password}
+        params = {
+            **AUTH_PARAMS,
+            "pushid": self._push_id,
+            "user": self._username,
+            "password": self._password,
+        }
         try:
             async with self._session.get(
                 f"{self._base_url}/authid",
@@ -217,6 +272,7 @@ class DSBClient:
             title = str(node.get("Title") or parent_title or "")
             children = node.get("Childs") or []
             if detail:
+                con_type = node.get("ConType")
                 items.append(
                     DSBItem(
                         id=str(node.get("Id") or ""),
@@ -225,6 +281,10 @@ class DSBClient:
                         date_raw=str(node.get("Date") or ""),
                         url=detail,
                         is_html=detail.lower().split("?", 1)[0].endswith(_HTML_EXTENSIONS),
+                        content_hash="",
+                        ticks=_ticks_from_url(detail),
+                        con_type=con_type if isinstance(con_type, int) else None,
+                        preview_url=_full_preview_url(node.get("Preview")),
                     )
                 )
             for child in children:
@@ -252,13 +312,17 @@ class DSBClient:
             for node in payload:
                 if not isinstance(node, dict):
                     continue
+                detail = str(node.get("Detail") or "")
+                text = detail.strip()
                 items.append(
                     DSBItem(
                         id=str(node.get("Id") or ""),
                         title=str(node.get("Title") or ""),
                         date=_parse_dsb_datetime(str(node.get("Date") or "")),
                         date_raw=str(node.get("Date") or ""),
-                        url=str(node.get("Detail") or ""),
+                        url=detail,
+                        content_hash=content_hash(text) if text else "",
+                        text=text,
                     )
                 )
         return items
@@ -277,6 +341,9 @@ class DSBClient:
                 if "image" in content_type or "pdf" in content_type:
                     raise DSBConnectionError(f"Plan '{item.title}' is not HTML ({content_type})")
                 raw = await resp.read()
+                # Fingerprint the bytes before parsing: the change
+                # detection compares hashes, not parse results.
+                item.content_hash = content_hash(raw)
         except asyncio.TimeoutError as err:
             raise DSBConnectionError(f"Timeout while fetching plan '{item.title}'") from err
         except aiohttp.ClientError as err:
@@ -312,6 +379,7 @@ class DSBClient:
                 _LOGGER.warning("Plan '%s' could not be loaded: %s", item.title, result)
                 data.plan_errors[item.title] = str(result)
                 continue
+            data.plan_results[item.id] = result
             data.entries.extend(result.entries)
             data.infos.extend(result.infos)
             for day in result.days:

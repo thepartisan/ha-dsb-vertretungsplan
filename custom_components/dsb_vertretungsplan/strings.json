@@ -40,14 +40,22 @@
     "step": {
       "init": {
         "title": "DSB Vertretungsplan",
-        "description": "Der Sensor „Vertretungsplan“ enthält die Einträge von heute bis in N Tagen. Für jede Klasse unter „Klassen“ gibt es zusätzlich einen Sensor mit ihren Einträgen, z. B. für ein Display.",
+        "description": "Der Sensor „Vertretungsplan“ enthält die Einträge von heute bis in N Tagen. Für jede Klasse unter „Klassen“ gibt es zusätzlich einen Sensor mit ihren Einträgen, z. B. für ein Display. Ändert DSB etwas, feuert die Integration das Event „dsb_vertretungsplan_change“ — wie und wohin eine Benachrichtigung geht, entscheidest du mit eigenen Automationen.",
         "data": {
           "days_ahead": "Vorschau in Tagen",
           "scan_interval_minutes": "Abfrageintervall",
-          "classes": "Klassen"
+          "classes": "Klassen",
+          "poll_profile": "Abfrage-Profil",
+          "push_register": "Push-Registrierung (experimentell)",
+          "push_token": "Push-Token",
+          "push_insecure_tls": "TLS-Prüfung bei apip.dsbmobile.de aus"
         },
         "data_description": {
-          "classes": "Klasse wie im Plan, z. B. 08b. Sensor: „Vertretungen 08b“."
+          "classes": "Klasse wie im Plan, z. B. 08b. Sensor: „Vertretungen 08b“. Sind Klassen gesetzt, enthalten die Change-Events nur Einträge, die diese Klassen betreffen.",
+          "poll_profile": "„Fest“: das konfigurierte Intervall. „Smart“: Schulzeit (Mo–Fr 6–22 Uhr) alle 5 Minuten, Nacht 30 Minuten, Wochenende 60 Minuten — jeweils nie länger als das konfigurierte Intervall, dazu Zufalls-Jitter (nur „Smart“). Auf beiden Profilen verdoppelt ein fehlgeschlagener Abfrageversuch das nächste Intervall (Fehler-Backoff, maximal ×8, gedeckelt bei 24 h).",
+          "push_register": "Experimentell: sendet bei jedem Start einen Push-Token zu DSB (authid-Login + POST apip.dsbmobile.de/filters, wie die Android-App) — nur die Empfangs-Seite, keine Zustellung über Home Assistant. Ob DSB daraus tatsächlich Zustellungen macht, ist von außen nicht überprüfbar — das Zertifikat von apip.dsbmobile.de ist seit 10/2024 abgelaufen, mehrere Endpunkte antworten mit 500. Der Sensor „Push-Status“ zeigt jede Antwort im Detail.",
+          "push_token": "Token, das beim authid-Login als „pushid“ mitgesendet wird (z. B. von einem Android-Relay bereitgestellt). Leer = ohne Token registrieren.",
+          "push_insecure_tls": "apip.dsbmobile.de sendet seit 10/2024 ein abgelaufenes TLS-Zertifikat (die Android-App umgeht die Hostname-Prüfung). Nur aktivieren, wenn die Registrierung trotz Zertifikatsfehler durchkommen soll — die Verbindung wird dann ohne geprüfte TLS-Zertifikate aufgebaut."
         }
       }
     }
@@ -72,6 +80,15 @@
       "last_update": {
         "name": "Letzte Abfrage"
       },
+      "last_change": {
+        "name": "Letzte Änderung"
+      },
+      "push_status": {
+        "name": "Push-Status"
+      },
+      "last_relay_push": {
+        "name": "Letzte Relay-Zustellung"
+      },
       "class_plan": {
         "name": "Vertretungen {class_name}"
       }
@@ -94,6 +111,32 @@
         "days_ahead": {
           "name": "Tage",
           "description": "Anzahl Tage ab heute. Standard: Option der Integration."
+        },
+        "config_entry": {
+          "name": "Zugang",
+          "description": "Nur nötig, wenn mehrere DSB-Zugänge eingerichtet sind."
+        }
+      }
+    },
+    "relay_push": {
+      "name": "Relay-Push weiterleiten",
+      "description": "Verwandelt eine DSB-Benachrichtigung, die auf einem Gerät eingegangen ist (z. B. per Android-Relay), in das Event „dsb_vertretungsplan_relay_push“ — die Zustellung übernimmst du mit eigenen Automationen. Identische Titel-, Text- und Link-Paare werden zwei Minuten lang nicht doppelt gesendet.",
+      "fields": {
+        "title": {
+          "name": "Titel",
+          "description": "z. B. „Neue Vertretungen 08b“."
+        },
+        "message": {
+          "name": "Nachricht",
+          "description": "Inhalt der Benachrichtigung."
+        },
+        "url": {
+          "name": "Link",
+          "description": "Der Plan-Link, falls die Benachrichtigung einen enthält."
+        },
+        "source": {
+          "name": "Quelle",
+          "description": "Bezeichnung des Relays, z. B. „android-relay“."
         },
         "config_entry": {
           "name": "Zugang",

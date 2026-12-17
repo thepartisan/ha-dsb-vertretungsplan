@@ -12,6 +12,7 @@ from homeassistant.config_entries import ConfigFlow, ConfigFlowResult, OptionsFl
 from homeassistant.const import CONF_PASSWORD, CONF_USERNAME
 from homeassistant.core import callback
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers.selector import (
     NumberSelector,
     NumberSelectorConfig,
@@ -25,14 +26,22 @@ from .api import DSBAuthError, DSBClient, DSBError
 from .const import (
     CONF_CLASSES,
     CONF_DAYS_AHEAD,
+    CONF_POLL_PROFILE,
+    CONF_PUSH_INSECURE_TLS,
+    CONF_PUSH_REGISTER,
+    CONF_PUSH_TOKEN,
     CONF_SCAN_INTERVAL_MINUTES,
     DEFAULT_DAYS_AHEAD,
+    DEFAULT_POLL_PROFILE,
+    DEFAULT_PUSH_REGISTER,
     DEFAULT_SCAN_INTERVAL_MINUTES,
     DOMAIN,
     MAX_DAYS_AHEAD,
     MAX_SCAN_INTERVAL_MINUTES,
     MIN_DAYS_AHEAD,
     MIN_SCAN_INTERVAL_MINUTES,
+    POLL_PROFILE_FIXED,
+    POLL_PROFILE_SMART,
 )
 from .coordinator import DSBConfigEntry, clean_classes
 
@@ -79,6 +88,22 @@ def _options_schema(defaults: Mapping[str, Any]) -> vol.Schema:
                 CONF_CLASSES,
                 description={"suggested_value": list(defaults.get(CONF_CLASSES, []))},
             ): _CLASSES,
+            vol.Optional(
+                CONF_POLL_PROFILE,
+                default=defaults.get(CONF_POLL_PROFILE, DEFAULT_POLL_PROFILE),
+            ): vol.In([POLL_PROFILE_FIXED, POLL_PROFILE_SMART]),
+            vol.Optional(
+                CONF_PUSH_REGISTER,
+                default=defaults.get(CONF_PUSH_REGISTER, DEFAULT_PUSH_REGISTER),
+            ): cv.boolean,
+            vol.Optional(
+                CONF_PUSH_TOKEN,
+                description={"suggested_value": str(defaults.get(CONF_PUSH_TOKEN, ""))},
+            ): _PASSWORD,
+            vol.Optional(
+                CONF_PUSH_INSECURE_TLS,
+                default=defaults.get(CONF_PUSH_INSECURE_TLS, False),
+            ): cv.boolean,
         }
     )
 
@@ -87,7 +112,7 @@ class DSBConfigFlow(ConfigFlow, domain=DOMAIN):
     """Handle the config flow."""
 
     VERSION = 1
-    MINOR_VERSION = 2
+    MINOR_VERSION = 3
 
     @staticmethod
     @callback
@@ -191,7 +216,7 @@ class DSBConfigFlow(ConfigFlow, domain=DOMAIN):
 
 
 class DSBOptionsFlow(OptionsFlow):
-    """Options: preview window, polling interval, classes. Changing them reloads the entry."""
+    """Options: preview window, polling interval, classes, polling profile, push. Reloads on change."""
 
     async def async_step_init(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         """Show and store the options."""
@@ -201,6 +226,16 @@ class DSBOptionsFlow(OptionsFlow):
                     CONF_DAYS_AHEAD: int(user_input[CONF_DAYS_AHEAD]),
                     CONF_SCAN_INTERVAL_MINUTES: int(user_input[CONF_SCAN_INTERVAL_MINUTES]),
                     CONF_CLASSES: clean_classes(user_input.get(CONF_CLASSES, [])),
+                    CONF_POLL_PROFILE: str(
+                        user_input.get(CONF_POLL_PROFILE, DEFAULT_POLL_PROFILE)
+                    ),
+                    CONF_PUSH_REGISTER: bool(
+                        user_input.get(CONF_PUSH_REGISTER, DEFAULT_PUSH_REGISTER)
+                    ),
+                    CONF_PUSH_TOKEN: str(user_input.get(CONF_PUSH_TOKEN) or "").strip(),
+                    CONF_PUSH_INSECURE_TLS: bool(
+                        user_input.get(CONF_PUSH_INSECURE_TLS, False)
+                    ),
                 }
             )
         return self.async_show_form(
